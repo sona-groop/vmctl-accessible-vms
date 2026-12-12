@@ -30,7 +30,7 @@ What it does:
 Download the script, put it where root can run it, and let it check the server:
 
 ```sh
-sudo curl -fLo /usr/local/sbin/vmctl https://raw.githubusercontent.com/kcrpine/vmctl-accessible-vms/main/vmctl
+sudo curl -fLo /usr/local/sbin/vmctl https://raw.githubusercontent.com/sona-groop/vmctl-accessible-vms/main/vmctl
 sudo chmod 755 /usr/local/sbin/vmctl
 sudo vmctl check
 ```
@@ -40,7 +40,7 @@ sudo vmctl check
 Or clone the repository:
 
 ```sh
-git clone https://github.com/kcrpine/vmctl-accessible-vms.git
+git clone https://github.com/sona-groop/vmctl-accessible-vms.git
 sudo install -m 755 vmctl-accessible-vms/vmctl /usr/local/sbin/vmctl
 ```
 
