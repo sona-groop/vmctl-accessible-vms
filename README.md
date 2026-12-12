@@ -2,6 +2,10 @@
 
 vmctl is one Bash script that builds and manages virtual machines (KVM, QEMU and libvirt) on a Linux server. It was written to be used with a screen reader: every question is a plain numbered menu or a yes/no prompt, every step prints a sentence about what it is doing, and nothing needs a graphical installer.
 
+## A proud part of Sona Linux
+
+vmctl is now a proud part of Sona Linux. Thanks to Chase for adding it. Everyone on the Sona team now has access to work on vmctl, to fix things and to add things.
+
 What it does:
 
 - **Windows 11, Windows 10, Windows 11 LTSC, Windows 10 LTSC and Tiny11, fully unattended.** It installs VirtIO drivers, sound, the QEMU guest agent and Remote Desktop. **NVDA is installed and starts at the sign-in screen**, so you hear Windows from the first boot.
