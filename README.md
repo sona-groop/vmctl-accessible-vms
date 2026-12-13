@@ -80,6 +80,31 @@ To connect:
 
   Either way the shared folder stays, so you can drop in other installers later. `vmctl info NAME` shows which browser the VM got.
 
+## Importing an existing system (`vmctl import`)
+
+Already have a computer or VM with Windows or Linux set up the way you like it? Copy its disk image to the server and run:
+
+```sh
+sudo vmctl import /path/to/image.img
+```
+
+vmctl asks for the VM name, RAM, CPU cores, the account you sign in with, who may connect, and whether there is a data disk image too. Every question also has a flag (see `vmctl import --help`).
+
+- **Image types:** `.img`, `.raw`, `.qcow2`, `.vmdk`, `.vdi`, `.vhd`, `.vhdx` and `.ova`, also when packed in `.gz`, `.xz`, `.zst`, `.bz2`, `.zip` or `.tar`. An `.ova` with two disks uses the second one as the data disk.
+- **Your image is never changed.** vmctl works on a copy.
+- **The copy is thin, like a new disk:** it is not preallocated, blank and unused areas (including the space of deleted files) are left out, and it grows on the server only as data is written.
+- **Drivers:** vmctl looks inside the image first. If Windows or Linux lacks the VirtIO drivers or the QEMU guest agent, virt-v2v adds them to the copy. If they are already there, the image is copied as it is.
+- **After the first start**, a background helper turns on Remote Desktop and allows it through the Windows firewall, adds the remaining VirtIO drivers, turns off sleep and Fast Startup, and brings data disks online. It installs NVDA only when the image does not already have it, and sets NVDA to start after sign-in for every account. Follow it with `vmctl progress NAME`.
+- **Ports:** like any other VM, it gets a remote-viewer port and `.vv` file, plus a Remote Desktop port and `.rdp` file (Windows) or an SSH port (Linux).
+- **Data disk images** are copied and attached as a second disk exactly as they are. vmctl never formats them.
+- **Bigger disk:** give a larger system disk size (`--disk 200G`) and the partition inside is grown after the first start. When the Windows Recovery partition sits right after C:, vmctl moves Recovery into C: (as Microsoft documents) so C: can use all of the space.
+- **Other systems,** or a disk vmctl cannot look inside (for example one encrypted with BitLocker), start in compatibility mode: a SATA disk and an e1000e network card, which need no extra drivers. `--drivers compat` forces this mode.
+- **An `.iso`** is an installer or live disc, not an installed system. vmctl offers to hand it to `vmctl create` instead.
+
+Before making an image of a Windows PC, shut it down fully so its disk is closed: open a command prompt and run `shutdown /s /t 0`. A normal shutdown with Fast Startup leaves Windows half-hibernated, and drivers cannot be added to it. Turn BitLocker off first, too.
+
+The first import installs virt-v2v, the guestfs tools and rhsrvany. Windows 10 and 11 keep many system files compressed (Compact OS), which these tools can only read with the ntfs-3g system-compression plugin by Eric Biggers. Debian does not package it, so vmctl downloads its source code from a fixed commit, checks it against a checksum, and builds it. All of this happens once.
+
 ## Everyday commands
 
 | Command | What it does |
@@ -90,7 +115,8 @@ To connect:
 | `vmctl stop NAME` | Clean shutdown |
 | `vmctl reboot NAME` | Restart and read out the boot |
 | `vmctl screen NAME` | Read out the text on the VM's screen right now |
-| `vmctl progress NAME` | Follow a Windows install step by step |
+| `vmctl import IMAGE` | Make a VM from a disk image that already has a system on it |
+| `vmctl progress NAME` | Follow a Windows install or an import step by step |
 | `vmctl password NAME [USER]` | Reset a password inside the VM |
 | `vmctl forward add NAME HOSTPORT GUESTPORT` | Open another port to the VM |
 | `vmctl hostport add NAME PORT` | Let the VM reach a program on the server itself, TCP and UDP (see below) |

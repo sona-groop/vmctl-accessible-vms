@@ -15,6 +15,10 @@
 #     /mnt/vmshare). virtiofsd runs as the owner, not as root.
 #   * Linux: install from an ISO through remote-viewer (SPICE, with sound), or
 #     an unattended Debian/Ubuntu cloud image with cloud-init.
+#   * Import: make a VM from a disk image that already has a system on it
+#     (.img .vmdk .vdi .vhdx .ova ...). virt-v2v adds VirtIO drivers and the
+#     guest agent when they are missing; Remote Desktop is turned on and NVDA
+#     is installed only when the image does not have it (vmctl import).
 #   * Every VM gets a SPICE port and a remote-viewer (.vv) connection file;
 #     Windows VMs also get a Remote Desktop (.rdp) file (vmctl rdp NAME).
 #   * Host -> VM port forwards for hosting services.
@@ -26,7 +30,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-VMCTL_VERSION=1.2
+VMCTL_VERSION=1.3
 SELF=$(readlink -f "$0")
 CONF_DIR=/etc/vmctl
 CONF=$CONF_DIR/vmctl.conf
@@ -216,6 +220,7 @@ load_vm() {   # sets NAME OS KIND MODE IP MAC SPICE_PORT SPICE_PASS ALLOW STATUS
     # never let it point outside $VMS_DIR.
     [[ $1 =~ ^[A-Za-z][A-Za-z0-9-]{0,14}$ ]] || die "no VM called '$1' (see: vmctl list)"
     OWNER= SNAP_AUTO= SNAP_KEEP= SHARE_DIR= SHARE_GUEST_ID= TINY11_BROWSER=   # older records do not have these
+    IMPORT_FROM= IMPORT_DRV= IMPORT_NVDA= IMPORT_GROW= SETUP_RESULT=
     f=$(vm_env "$1")
     [[ -f $f ]] || die "no VM called '$1' (see: vmctl list)"
     # shellcheck source=/dev/null
@@ -226,7 +231,8 @@ save_vm() {   # save_vm NAME  (writes the variables listed below)
     local f k; f=$(vm_env "$1")
     {
         for k in NAME OS OS_LABEL KIND MODE IP MAC SPICE_PORT SPICE_PASS ALLOW STATUS AUTOSTART DATA_DISKS \
-                 RAM_MB CPUS DISK_GB DISK SEED USERNAME CREATED OWNER SNAP_AUTO SNAP_KEEP SHARE_DIR SHARE_GUEST_ID TINY11_BROWSER; do
+                 RAM_MB CPUS DISK_GB DISK SEED USERNAME CREATED OWNER SNAP_AUTO SNAP_KEEP SHARE_DIR SHARE_GUEST_ID TINY11_BROWSER \
+                 IMPORT_FROM IMPORT_DRV IMPORT_NVDA IMPORT_GROW; do
             printf '%s=%q\n' "$k" "${!k-}"
         done
     } >"$f.tmp"
@@ -772,6 +778,11 @@ resume_installs() {
     local e name
     for e in "$VMS_DIR"/*.env; do
         name=$(basename "$e" .env)
+        if grep -q '^STATUS=importing$' "$e"; then
+            [[ $(vm_state "$name") == running ]] || "${VIRSH[@]}" start "$name" >/dev/null 2>&1 || true
+            start_import_helper "$name"
+            continue
+        fi
         grep -q '^STATUS=installing$' "$e" || continue
         if [[ $(vm_state "$name") != running ]]; then
             event "$name" "The server restarted during the Windows install; starting the VM so setup can continue"
@@ -2556,7 +2567,7 @@ write_rdp() {
     # CRLF line ends, as the Windows Remote Desktop client writes them.
     sed 's/$/\r/' >"$f" <<EOF
 full address:s:$PUBLIC_HOST:$port
-username:s:.\\$USERNAME
+${USERNAME:+username:s:.\\$USERNAME}
 prompt for credentials:i:0
 promptcredentialonce:i:1
 enablecredsspsupport:i:1
@@ -3168,6 +3179,11 @@ current_stage() {   # last "STAGE n/6 ..." line Windows sent over COM1
 cmd_progress() {
     local name=${1-}; [[ -n $name ]] || die "usage: vmctl progress NAME"
     load_vm "$name"
+    if [[ ${MODE-} == import ]]; then
+        if [[ $STATUS == importing ]]; then import_progress "$name"
+        else msg "$name has finished importing."; [[ -n ${SETUP_RESULT:-} ]] && msg "Result: $SETUP_RESULT"; fi
+        return 0
+    fi
     [[ $KIND == windows ]] || die "$name is not a Windows VM; only Windows installs are tracked"
     if [[ $STATUS == ready ]]; then
         msg "$name has finished installing."
@@ -3421,6 +3437,1159 @@ cmd_watch_install() {
             event "$name" "No blank data disk found to format (it may already be set up); check with: vmctl disk setup $name"
         fi
     fi
+}
+
+# ---------------------------------------------------------------- import
+# vmctl import: make a VM from a disk image that already has a system on it
+# (for example a Windows PC copied to an .img, a VMware .vmdk / .ova, a
+# VirtualBox .vdi or a Hyper-V .vhdx). The image is copied, never changed.
+# Windows or Linux without VirtIO drivers or the guest agent gets them from
+# virt-v2v; after the first start vmctl turns on Remote Desktop, adds the other
+# VirtIO drivers and installs NVDA only if the image does not have it yet.
+# Systems vmctl does not recognise are started in compatibility mode (SATA
+# disk, e1000e network card), which needs no extra drivers.
+
+# Packages only imports need, installed the first time: virt-v2v (drivers and
+# guest agent into an existing system), guestfs tools (looking inside images),
+# rhsrvany (the Windows first-boot service virt-v2v uses to install the agent).
+ensure_import_deps() {
+    _ensure_import_pkgs
+    ensure_wof_plugin || warn "Windows 10/11 images with compressed system files will start in compatibility mode"
+}
+_ensure_import_pkgs() {
+    local miss=()
+    command -v virt-v2v >/dev/null || miss+=(virt-v2v)
+    command -v virt-customize >/dev/null || miss+=(virt-customize)
+    python3 -c 'import guestfs' 2>/dev/null || miss+=("python3 guestfs")
+    (( ${#miss[@]} )) || return 0
+    step "Installing the image conversion tools: ${miss[*]}"
+    msg "This happens once and takes a few minutes. Details go to /var/log/vmctl-install.log."
+    case $(pkg_mgr) in
+        apt)    local want=(virt-v2v guestfs-tools libguestfs-tools python3-guestfs rhsrvany) have=() p
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -q >>/var/log/vmctl-install.log 2>&1 || true
+                for p in "${want[@]}"; do apt-cache show "$p" >/dev/null 2>&1 && have+=("$p"); done
+                apt-get install -y -q "${have[@]}" >>/var/log/vmctl-install.log 2>&1 \
+                    || die "installing the image conversion tools failed; see /var/log/vmctl-install.log" ;;
+        dnf)    dnf install -y virt-v2v guestfs-tools python3-libguestfs mingw-srvany-redistributable >>/var/log/vmctl-install.log 2>&1 || true ;;
+        zypper) zypper --non-interactive install virt-v2v guestfs-tools python3-libguestfs >>/var/log/vmctl-install.log 2>&1 || true ;;
+        pacman) pacman -Sy --needed --noconfirm virt-v2v guestfs-tools >>/var/log/vmctl-install.log 2>&1 || true ;;
+    esac
+    command -v virt-v2v >/dev/null && command -v virt-customize >/dev/null && python3 -c 'import guestfs' 2>/dev/null \
+        || die "virt-v2v, guestfs-tools and the python3 guestfs module are needed for vmctl import; install them and run it again"
+    msg "Image conversion tools installed."
+}
+
+# Windows 10/11 keep many system files compressed (Compact OS, WOF reparse
+# tag 0x80000017). ntfs-3g reads them only with Eric Biggers' system-
+# compression plugin, which Debian does not package, so vmctl builds it once
+# from a fixed commit (checksum checked) and adds it to the libguestfs
+# appliance too. Without it libguestfs and virt-v2v do not recognise Windows.
+WOF_COMMIT=94d55d4196a62d257280e6405e0c4caca2f728e8
+WOF_SHA256=fdeeedd7aee88469c5ed5f856d35079643bf4aea02cb81675e064abb318b50b6
+ensure_wof_plugin() {
+    local dir so app tgz work
+    dir=$( { strings "$(command -v ntfs-3g)" 2>/dev/null || true; } | sed -n 's|^Plugin path: ||p' | head -n1)
+    [[ -n $dir ]] || dir=/usr/lib/$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)/ntfs-3g
+    so=$dir/ntfs-plugin-80000017.so
+    app=$(ls -d /usr/lib/*/guestfs/supermin.d /usr/lib64/guestfs/supermin.d 2>/dev/null | head -n1 || true)
+    tgz=${app:+$app/zz-vmctl-ntfs3g-plugin.tar.gz}
+    if [[ -f $so ]] && [[ -z $tgz || -f $tgz ]]; then return 0; fi
+    if [[ ! -f $so ]]; then
+        step "Adding support for compressed Windows system files (ntfs-3g system-compression plugin)"
+        msg "Windows 10 and 11 keep many system files compressed; without this plugin vmctl cannot look inside them."
+        msg "It is built once from its source code; details go to /var/log/vmctl-install.log."
+        case $(pkg_mgr) in
+            apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -q ntfs-3g-dev build-essential autoconf automake libtool pkg-config binutils \
+                     >>/var/log/vmctl-install.log 2>&1 || { warn "could not install the build tools"; return 1; } ;;
+            dnf) dnf install -y ntfs-3g-devel gcc make autoconf automake libtool pkgconf binutils >>/var/log/vmctl-install.log 2>&1 || { warn "could not install the build tools"; return 1; } ;;
+            *)   warn "install the ntfs-3g system-compression plugin yourself (https://github.com/ebiggers/ntfs-3g-system-compression)"; return 1 ;;
+        esac
+        work=$(mktemp -d)
+        if ! curl -fsSL -o "$work/src.tar.gz" "https://github.com/ebiggers/ntfs-3g-system-compression/archive/$WOF_COMMIT.tar.gz"; then
+            rm -rf "$work"; warn "could not download the plugin's source code"; return 1
+        fi
+        if [[ $(sha256sum "$work/src.tar.gz" | cut -d' ' -f1) != "$WOF_SHA256" ]]; then
+            rm -rf "$work"; warn "the plugin's source code did not match its checksum; not building it"; return 1
+        fi
+        if ! ( cd "$work" && tar xzf src.tar.gz && cd ntfs-3g-system-compression-* && autoreconf -i && ./configure && make ) \
+               >>/var/log/vmctl-install.log 2>&1; then
+            rm -rf "$work"; warn "building the plugin failed; see /var/log/vmctl-install.log"; return 1
+        fi
+        install -D -m 644 "$(ls "$work"/ntfs-3g-system-compression-*/.libs/ntfs-plugin-80000017.so)" "$so"
+        rm -rf "$work"
+        msg "  Plugin installed: $so"
+    fi
+    if [[ -n $tgz ]]; then
+        # libguestfs builds its small helper VM from the host's files; this
+        # tarball adds the plugin to it. Its cached copy is rebuilt next time.
+        work=$(mktemp -d)
+        install -D -m 644 "$so" "$work$so"
+        tar -C "$work" -czf "$tgz" "${so#/}"
+        rm -rf "$work" /var/tmp/.guestfs-0
+        msg "  Added the plugin to the libguestfs helper (used by virt-v2v)"
+    fi
+}
+
+# A tool for unpacking, installed when an archive needs it.
+ensure_tool() {   # ensure_tool COMMAND APT-PACKAGE
+    command -v "$1" >/dev/null && return 0
+    msg "Installing $2 (needed to unpack this file)"
+    case $(pkg_mgr) in
+        apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$2" >>/var/log/vmctl-install.log 2>&1 || true ;;
+        dnf) dnf install -y "$2" >>/var/log/vmctl-install.log 2>&1 || true ;;
+    esac
+    command -v "$1" >/dev/null || die "$1 is needed to unpack this file; install $2 and run it again"
+}
+
+# image_kind FILE -> iso | gz | xz | zst | bz2 | zip | tar | disk
+image_kind() {
+    local f=$1 magic
+    [[ $(dd if="$f" bs=1 skip=32769 count=5 2>/dev/null | tr -d '\0') == CD001 ]] && { echo iso; return; }
+    magic=$(head -c 6 "$f" | od -An -tx1 | tr -d ' \n')
+    case $magic in
+        1f8b*)        echo gz ;;
+        fd377a585a00) echo xz ;;
+        28b52ffd*)    echo zst ;;
+        425a68*)      echo bz2 ;;
+        504b0304*)    echo zip ;;
+        *) if [[ $(dd if="$f" bs=1 skip=257 count=5 2>/dev/null | tr -d '\0') == ustar ]]; then echo tar; else echo disk; fi ;;
+    esac
+}
+
+is_disk_name() { [[ ${1,,} =~ \.(img|raw|bin|dd|qcow2|qcow|vmdk|vdi|vhd|vhdx|vpc)$ ]]; }
+
+# wait_with_size PID FILE WHAT: plain progress line every 20 s while PID runs.
+wait_with_size() {
+    local pid=$1 f=$2 what=$3
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 20
+        kill -0 "$pid" 2>/dev/null || break
+        msg "  $what: $(human_mb "$(stat -c %s "$f" 2>/dev/null || echo 0)") MB so far"
+    done
+    wait "$pid"
+}
+
+# unpack_image FILE DIR: prints the disk images to use, one per line (the
+# file itself when it is not an archive). Archives are unpacked into DIR.
+unpack_image() {
+    local f=$1 dir=$2 kind out m n=0 base
+    kind=$(image_kind "$f")
+    case $kind in
+        disk|iso) echo "$f"; return 0 ;;
+        gz|xz|zst|bz2)
+            base=$(basename "$f"); base=${base%.*}
+            [[ $base == "$(basename "$f")" || -z $base ]] && base=image
+            out="$dir/$base"
+            local prog=gzip; case $kind in xz) prog=xz; ensure_tool xz xz-utils >&2 ;; zst) prog=zstd; ensure_tool zstd zstd >&2 ;; bz2) prog=bzip2; ensure_tool bzip2 bzip2 >&2 ;; esac
+            msg "Unpacking $(basename "$f") ($kind) into $out" >&2
+            "$prog" -dc "$f" >"$out" &
+            wait_with_size $! "$out" "unpacked" >&2 || die "unpacking $(basename "$f") failed"
+            unpack_image "$out" "$dir" ;;
+        tar|zip)
+            msg "Unpacking the disk images from $(basename "$f")" >&2
+            local list=()
+            if [[ $kind == tar ]]; then
+                mapfile -t list < <(tar -tf "$f")
+            else
+                ensure_tool unzip unzip >&2
+                mapfile -t list < <(unzip -Z1 "$f")
+            fi
+            for m in "${list[@]}"; do
+                # never write outside DIR
+                [[ $m == /* || $m == *..* ]] && continue
+                is_disk_name "$m" || [[ ${m,,} =~ \.(gz|xz|zst)$ ]] || continue
+                if [[ $kind == tar ]]; then tar -xf "$f" -C "$dir" -- "$m" >&2 || die "unpacking $m failed"
+                else unzip -q -o "$f" "$m" -d "$dir" >&2 || die "unpacking $m failed"; fi
+                msg "  unpacked $m ($(human_mb "$(stat -c %s "$dir/$m")") MB)" >&2
+                unpack_image "$dir/$m" "$dir"; n=$((n + 1))
+            done
+            (( n )) || die "$(basename "$f") contains no disk image (looked for .vmdk .img .raw .qcow2 .vdi .vhd .vhdx)" ;;
+    esac
+}
+
+# Look inside a system disk image. Sets IMG_OS (windows|linux|other),
+# IMG_PRODUCT IMG_DISTRO IMG_OSINFO IMG_BUILD IMG_HOST IMG_FW (uefi|bios)
+# IMG_VIRTIO IMG_QGA IMG_NVDA IMG_NVDA_VER IMG_HIBER IMG_HOME (yes|no) IMG_CRYPT.
+inspect_image() {   # inspect_image FILE FORMAT
+    local k v
+    IMG_OS=other IMG_PRODUCT= IMG_DISTRO= IMG_OSINFO= IMG_BUILD= IMG_HOST= IMG_FW=bios
+    IMG_VIRTIO=no IMG_QGA=no IMG_NVDA=no IMG_NVDA_VER= IMG_HIBER=no IMG_HOME=no IMG_CRYPT=
+    while IFS='=' read -r k v; do
+        case $k in
+            IMG_OS|IMG_PRODUCT|IMG_DISTRO|IMG_OSINFO|IMG_BUILD|IMG_HOST|IMG_FW|IMG_VIRTIO|IMG_QGA|IMG_NVDA|IMG_NVDA_VER|IMG_HIBER|IMG_HOME|IMG_CRYPT)
+                printf -v "$k" '%s' "$(tr -cd '[:print:]' <<<"$v")" ;;
+        esac
+    done < <(LIBGUESTFS_BACKEND=direct python3 -I - "$1" "$2" 2>/dev/null <<'EOF'
+import sys, guestfs
+g = guestfs.GuestFS(python_return_dict=True)
+g.add_drive_opts(sys.argv[1], readonly=1, format=sys.argv[2])
+g.launch()
+out = {}
+ESP = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+fw = "bios"
+try:
+    if g.part_get_parttype("/dev/sda") == "gpt":
+        for p in g.part_list("/dev/sda"):
+            try:
+                if g.part_get_gpt_type("/dev/sda", p["part_num"]).upper() == ESP:
+                    fw = "uefi"
+            except Exception:
+                pass
+except Exception:
+    pass
+out["IMG_FW"] = fw
+try:
+    fss = g.list_filesystems()
+    crypt = sorted(set(t for t in fss.values() if t in ("crypto_LUKS", "BitLocker")))
+    out["IMG_CRYPT"] = ",".join(crypt)
+except Exception:
+    pass
+roots = g.inspect_os()
+def first(fn, *a):
+    try:
+        return fn(*a)
+    except Exception:
+        return ""
+def exists(path):
+    try:
+        return g.is_file(g.case_sensitive_path(path))
+    except Exception:
+        return False
+if roots:
+    r = roots[0]
+    typ = first(g.inspect_get_type, r)
+    out["IMG_OS"] = typ if typ in ("windows", "linux") else "other"
+    out["IMG_PRODUCT"] = first(g.inspect_get_product_name, r)
+    out["IMG_DISTRO"] = first(g.inspect_get_distro, r)
+    out["IMG_OSINFO"] = first(g.inspect_get_osinfo, r)
+    out["IMG_BUILD"] = first(g.inspect_get_build_id, r)
+    out["IMG_HOST"] = first(g.inspect_get_hostname, r)
+    mps = first(g.inspect_get_mountpoints, r) or {}
+    for mp in sorted(mps, key=len):
+        try:
+            g.mount_ro(mps[mp], mp)
+        except Exception:
+            pass
+    if typ == "windows":
+        sysroot = first(g.inspect_get_windows_systemroot, r) or "/Windows"
+        drv = sysroot + "/System32/drivers/"
+        # Windows 10/11 run newer drivers straight from the driver store.
+        try:
+            repo = [n.lower() for n in g.ls(g.case_sensitive_path(sysroot + "/System32/DriverStore/FileRepository"))]
+        except Exception:
+            repo = []
+        def has(drvname):
+            return exists(drv + drvname + ".sys") or any(n.startswith(drvname + ".inf_") for n in repo)
+        out["IMG_VIRTIO"] = "yes" if (has("viostor") or has("vioscsi")) and has("netkvm") else "no"
+        out["IMG_QGA"] = "yes" if exists("/Program Files/Qemu-ga/qemu-ga.exe") else "no"
+        nv = exists("/Program Files/NVDA/nvda.exe") or exists("/Program Files (x86)/NVDA/nvda.exe")
+        out["IMG_NVDA"] = "yes" if nv else "no"
+        if nv:
+            try:
+                for a in g.inspect_list_applications2(r):
+                    if a.get("app2_display_name", "").startswith("NVDA"):
+                        out["IMG_NVDA_VER"] = a.get("app2_version", "")
+                        break
+            except Exception:
+                pass
+        try:
+            hib = g.case_sensitive_path("/hiberfil.sys")
+            if g.is_file(hib) and g.pread(hib, 4, 0).lower() in (b"hibr", b"wake"):
+                out["IMG_HIBER"] = "yes"
+        except Exception:
+            pass
+        out["IMG_HOME"] = "yes" if "home" in out["IMG_PRODUCT"].lower() else "no"
+    elif typ == "linux":
+        out["IMG_QGA"] = "yes" if any(exists(p) for p in ("/usr/bin/qemu-ga", "/usr/sbin/qemu-ga", "/usr/libexec/qemu-ga")) else "no"
+        out["IMG_VIRTIO"] = "yes"
+else:
+    # Windows that libguestfs cannot recognise: system files stored with
+    # Windows' own compression (Compact OS, WOF reparse tag 0x80000017)
+    # cannot be read by ntfs-3g without its system-compression plugin.
+    for dev, t in (first(g.list_filesystems) or {}).items():
+        if t != "ntfs":
+            continue
+        try:
+            g.mount_ro(dev, "/")
+            if g.is_dir(g.case_sensitive_path("/Windows/System32/config")):
+                out["IMG_OS"] = "windows-unreadable"
+            g.umount_all()
+        except Exception:
+            try:
+                g.umount_all()
+            except Exception:
+                pass
+        if out.get("IMG_OS"):
+            break
+g.close()
+for k, v in out.items():
+    print("%s=%s" % (k, str(v).replace("\n", " ")))
+EOF
+    )
+    return 0
+}
+
+usage_import() {
+    cat <<'EOF'
+vmctl import [IMAGE] [options]     (anything not given is asked for)
+  Makes a VM from a disk image that already has a system on it, for example a
+  Windows PC copied to an image. The image itself is copied, never changed.
+  IMAGE can be .img .raw .qcow2 .vmdk .vdi .vhd .vhdx, an .ova, or one of those
+  packed in .gz .xz .zst .bz2 .zip or .tar. An .iso is an install or live disc:
+  vmctl offers to hand it to "vmctl create" instead.
+  What happens:
+    * Windows or Linux without VirtIO drivers or the QEMU guest agent: virt-v2v
+      adds them (the copy is converted, the image you gave stays as it was).
+    * After the first start: Remote Desktop and remote-viewer ports are opened,
+      Remote Desktop is turned on in Windows, the other VirtIO drivers are added,
+      and NVDA is installed only when it is not on the image already.
+    * Other systems start in compatibility mode (SATA disk, e1000e network card).
+  --image FILE         the system disk image (same as giving IMAGE)
+  --data-image FILE    an image of a data disk: copied too and attached as a second
+                       disk, as it is (never formatted). "none" = no data disk
+  --name NAME          VM name: letters, digits and dashes, up to 15 characters
+  --ram SIZE           e.g. 8G or 4096M
+  --cpus N             CPU cores
+  --disk SIZE          make the system disk bigger than in the image, e.g. 200G
+                       (the partition inside is grown too); default: as it is
+  --user NAME          the account you sign in with (for the .rdp file and hints)
+  --drivers MODE       auto (default) | convert (always run virt-v2v) | keep (only copy) |
+                       compat (SATA disk and e1000e network card, no driver changes)
+  --firmware F         auto (default, from the partition table) | uefi | bios
+  --nvda yes|no        Windows: install NVDA if the image does not have it (default yes)
+  --allow LIST         comma-separated IPs/subnets allowed to reach this VM's ports; "any" for everyone
+  --autostart yes|no   start the VM automatically whenever this server starts (default yes)
+  --owner USER         server account that may use "sudo vmctl snapshot" and "sudo vmctl share"
+  --no-wait            do not offer to follow the first start
+  -y, --yes            do not ask for final confirmation
+EOF
+}
+
+IMPORT_WORK=
+import_abort() {
+    create_abort
+    [[ -n $IMPORT_WORK && -d $IMPORT_WORK ]] && rm -rf -- "$IMPORT_WORK"
+    IMPORT_WORK=
+    return 0
+}
+
+# ask_image VAR "Question" [allow-none]
+ask_image() {
+    local __v=$1 __q=$2 __none=${3-} __a
+    while :; do
+        if [[ -n $__none ]]; then ask __a "$__q, or press Enter for none" "none"; else ask __a "$__q"; fi
+        [[ -n $__none && ${__a,,} == none ]] && { printf -v "$__v" '%s' ""; return 0; }
+        __a=${__a/#\~/$HOME}
+        if [[ -f $__a && -r $__a ]]; then printf -v "$__v" '%s' "$(readlink -f "$__a")"; return 0; fi
+        msg "There is no file called $__a on this server."
+        (( INTERACTIVE )) || die "no such file: $__a"
+    done
+}
+
+cmd_import() {
+    local IMAGE= DATA_IMAGE= DATA_IMAGE_SET=0 NAME= RAM= CPUS_IN= DISK_IN= USERNAME= ALLOW= ALLOW_SET=0 NOWAIT=0 YES=0
+    local DRIVERS=auto FW_IN=auto NVDA_WANT=yes AUTOSTART= OWNER= OWNER_SET=0 SNAP_AUTO=yes SNAP_KEEP=$SNAP_KEEP_DEFAULT
+    while (( $# )); do
+        case $1 in
+            --image) IMAGE=$2; shift ;;
+            --data-image) DATA_IMAGE=$2; DATA_IMAGE_SET=1; shift ;;
+            --name) NAME=$2; shift ;;
+            --ram) RAM=$2; shift ;;
+            --cpus) CPUS_IN=$2; shift ;;
+            --disk) DISK_IN=$2; shift ;;
+            --user) USERNAME=$2; shift ;;
+            --drivers) DRIVERS=$2; shift ;;
+            --firmware) FW_IN=$2; shift ;;
+            --nvda) NVDA_WANT=$2; shift ;;
+            --allow) ALLOW=$2; ALLOW_SET=1; shift ;;
+            --autostart) AUTOSTART=$2; shift ;;
+            --owner) OWNER=$2; OWNER_SET=1; shift ;;
+            --no-wait) NOWAIT=1 ;;
+            -y|--yes) YES=1 ;;
+            -h|--help) usage_import; return ;;
+            -*) die "unknown option $1 (see: vmctl import --help)" ;;
+            *) [[ -z $IMAGE ]] || die "only one image can be given (use --data-image for a data disk)"; IMAGE=$1 ;;
+        esac
+        shift
+    done
+    case $DRIVERS in auto|convert|keep|compat) ;; *) die "--drivers must be auto, convert, keep or compat" ;; esac
+    case $FW_IN in auto|uefi|bios) ;; *) die "--firmware must be auto, uefi or bios" ;; esac
+    case ${NVDA_WANT,,} in y|yes) NVDA_WANT=yes ;; n|no) NVDA_WANT=no ;; *) die "--nvda must be yes or no" ;; esac
+
+    # --- the image
+    if [[ -n $IMAGE ]]; then
+        IMAGE=${IMAGE/#\~/$HOME}
+        [[ -f $IMAGE && -r $IMAGE ]] || die "no such file: $IMAGE"
+        IMAGE=$(readlink -f "$IMAGE")
+    else
+        msg "Give the image file to make a VM from. It must already be on this server; copy it here first,"
+        msg "for example with scp. It can be .img .raw .qcow2 .vmdk .vdi .vhd .vhdx or .ova, or packed in .gz .xz .zst or .zip."
+        ask_image IMAGE "Path of the image file"
+    fi
+    local kind; kind=$(image_kind "$IMAGE")
+    if [[ $kind == iso ]]; then
+        import_iso "$IMAGE" "$NAME"; return
+    fi
+
+    ensure_network
+    vmsg "Server check finished: ready to run virtual machines"
+    ensure_import_deps
+
+    # --- name
+    while :; do
+        [[ -n $NAME ]] || ask NAME "Name for the new VM (letters, digits, dashes; up to 15 characters)"
+        if [[ ! $NAME =~ ^[A-Za-z][A-Za-z0-9-]{0,14}$ ]]; then msg "That name is not allowed."; NAME=
+        elif vm_exists "$NAME" || "${VIRSH[@]}" dominfo "$NAME" >/dev/null 2>&1; then msg "A VM called $NAME already exists."; NAME=
+        else break; fi
+        (( INTERACTIVE )) || die "invalid or duplicate --name"
+    done
+
+    IMPORT_WORK="$STORE/import/$NAME"
+    rm -rf -- "$IMPORT_WORK"
+    install -d -m 700 "$STORE/import" "$IMPORT_WORK"
+    trap import_abort EXIT
+
+    # --- unpack and look inside
+    local disks=() SRC SRC_FMT
+    [[ $kind == disk ]] || step "Unpacking $(basename "$IMAGE")"
+    mapfile -t disks < <(unpack_image "$IMAGE" "$IMPORT_WORK")
+    (( ${#disks[@]} )) || die "no disk image found in $IMAGE"
+    SRC=${disks[0]}
+    if (( ${#disks[@]} > 1 )); then
+        msg "$(basename "$IMAGE") holds ${#disks[@]} disks. The first one, $(basename "$SRC"), is used as the system disk."
+        if (( ! DATA_IMAGE_SET )); then
+            DATA_IMAGE=${disks[1]}; DATA_IMAGE_SET=1
+            msg "The second one, $(basename "$DATA_IMAGE"), becomes the data disk."
+            (( ${#disks[@]} > 2 )) && msg "The others are not used; add them later with vmctl disk add if you need them."
+        fi
+    fi
+    SRC_FMT=$(qemu-img info -U --output=json "$SRC" 2>/dev/null | jq -r '.format // empty') || true
+    [[ -n $SRC_FMT ]] || die "$(basename "$SRC") is not a disk image qemu-img can read"
+    local SRC_GB; SRC_GB=$(( ( $(qemu-img info -U --output=json "$SRC" | jq -r '."virtual-size"') + 1073741823 ) / 1073741824 ))
+    step "Looking inside $(basename "$SRC") ($SRC_FMT, $SRC_GB GB)"
+    msg "This takes up to a minute."
+    inspect_image "$SRC" "$SRC_FMT"
+    local OS_LABEL KIND
+    case $IMG_OS in
+        windows) KIND=windows; OS_LABEL=${IMG_PRODUCT:-Windows}
+                 # Windows 11 still calls itself "Windows 10" in its registry
+                 [[ $IMG_BUILD =~ ^[0-9]+$ ]] && (( IMG_BUILD >= 22000 )) && OS_LABEL=${OS_LABEL/Windows 10/Windows 11}
+                 [[ $IMG_OSINFO == win11 ]] && OS_LABEL=${OS_LABEL/Windows 10/Windows 11}
+                 msg "Found: $OS_LABEL${IMG_BUILD:+ (build $IMG_BUILD)}${IMG_HOST:+, computer name $IMG_HOST}"
+                 if [[ $IMG_VIRTIO == yes ]]; then msg "VirtIO disk and network drivers: already installed"
+                 else msg "VirtIO disk and network drivers: not installed; they will be added"; fi
+                 if [[ $IMG_QGA == yes ]]; then msg "QEMU guest agent: already installed"
+                 else msg "QEMU guest agent: not installed; it will be added and installs itself at the first start"; fi
+                 if [[ $IMG_NVDA == yes ]]; then msg "NVDA: already installed${IMG_NVDA_VER:+ (version $IMG_NVDA_VER)}; it is left as it is"
+                 elif [[ $NVDA_WANT == yes ]]; then msg "NVDA: not installed; it is downloaded and installed after the first start"
+                 else msg "NVDA: not installed, and not installed by vmctl (--nvda no)"; fi
+                 [[ $IMG_HOME == yes ]] && msg "Note: Windows Home editions have no Remote Desktop. Use remote-viewer, or upgrade to Pro." ;;
+        linux)   KIND=linux; OS_LABEL=${IMG_PRODUCT:-Linux}
+                 # Debian says only "13.7": put the distribution's name in front
+                 [[ -n $IMG_DISTRO && ${OS_LABEL,,} != *"${IMG_DISTRO,,}"* ]] && OS_LABEL="${IMG_DISTRO^} $OS_LABEL"
+                 msg "Found: $OS_LABEL${IMG_HOST:+, host name $IMG_HOST}"
+                 if [[ $IMG_QGA == yes ]]; then msg "QEMU guest agent: already installed"
+                 else msg "QEMU guest agent: not installed; vmctl tries to add it"; fi ;;
+        windows-unreadable)
+                 KIND=windows; OS_LABEL=Windows; IMG_OS=windows
+                 msg "Found Windows, but its system files are stored in Windows' compressed form (Compact OS),"
+                 msg "which this server cannot read yet. So vmctl cannot add VirtIO drivers or the guest agent to it."
+                 msg "It can still be started in compatibility mode (SATA disk, e1000e network card). Then Remote Desktop"
+                 msg "and NVDA are not set up automatically: install the drivers from the VirtIO disc that stays attached."
+                 msg "Fix: vmctl normally builds the ntfs-3g system-compression plugin for this; see the warning above, then import again."
+                 DRIVERS=compat IMG_VIRTIO=no IMG_QGA=no ;;
+        *)       KIND=linux; OS_LABEL="Imported system"
+                 if [[ -n $IMG_CRYPT ]]; then
+                     msg "The disk is encrypted ($IMG_CRYPT), so vmctl cannot look inside or add drivers."
+                     [[ $IMG_CRYPT == *BitLocker* ]] && msg "For Windows with BitLocker: turn BitLocker off on that PC first (manage-bde -off C:), wait until it is decrypted, then make the image again."
+                 else
+                     msg "vmctl did not recognise a Windows or Linux system on this disk."
+                 fi
+                 msg "It can still be started in compatibility mode (SATA disk, e1000e network card)."
+                 DRIVERS=compat ;;
+    esac
+    if [[ $IMG_HIBER == yes ]]; then
+        msg ""
+        msg "Windows on this image was hibernated or shut down with Fast Startup, so its disk is not fully closed."
+        msg "Best: start that PC, open a command prompt and run: shutdown /s /t 0"
+        msg "That shuts it down completely. Then make the image again."
+        if [[ $DRIVERS != compat && ( $IMG_VIRTIO != yes || $IMG_QGA != yes || $DRIVERS == convert ) ]]; then
+            die "drivers cannot be added to a hibernated Windows (or use --drivers compat to start it without them)"
+        fi
+        confirm "Start it anyway?" || die "cancelled"
+    fi
+    local FW=$IMG_FW; [[ $FW_IN != auto ]] && FW=$FW_IN
+    msg "Firmware: $( [[ $FW == uefi ]] && echo "UEFI" || echo "BIOS (legacy)") $( [[ $FW_IN == auto ]] && echo "(from the disk's partition table)")"
+
+    # How the disk is converted.
+    local CONVERT=copy BUS=virtio NIC=virtio
+    case $DRIVERS in
+        compat)  BUS=sata NIC=e1000e ;;
+        keep)    ;;
+        convert) CONVERT=v2v ;;
+        auto)    if [[ $IMG_OS == linux ]]; then CONVERT=v2v
+                 elif [[ $IMG_OS == windows && ( $IMG_VIRTIO != yes || $IMG_QGA != yes ) ]]; then CONVERT=v2v; fi ;;
+    esac
+    [[ $CONVERT == v2v && $IMG_OS == other ]] && { warn "virt-v2v only converts Windows and Linux; using compatibility mode"; CONVERT=copy BUS=sata NIC=e1000e; }
+
+    # --- data disk image
+    if (( ! DATA_IMAGE_SET )) && (( INTERACTIVE )); then
+        msg "Do you also have an image of a data disk? It is copied too and attached as a second disk, exactly as it is."
+        ask_image DATA_IMAGE "Path of the data disk image" allow-none
+    fi
+    [[ ${DATA_IMAGE,,} == none ]] && DATA_IMAGE=
+    local DATA_SRC= DATA_FMT= DATA_GB=0
+    if [[ -n $DATA_IMAGE ]]; then
+        DATA_IMAGE=${DATA_IMAGE/#\~/$HOME}
+        [[ -f $DATA_IMAGE ]] || die "no such file: $DATA_IMAGE"
+        [[ $(image_kind "$DATA_IMAGE") == iso ]] && die "$DATA_IMAGE is a disc (ISO), not a disk image"
+        local dimgs=()
+        mapfile -t dimgs < <(unpack_image "$(readlink -f "$DATA_IMAGE")" "$IMPORT_WORK")
+        DATA_SRC=${dimgs[0]}
+        DATA_FMT=$(qemu-img info -U --output=json "$DATA_SRC" 2>/dev/null | jq -r '.format // empty') || true
+        [[ -n $DATA_FMT ]] || die "$(basename "$DATA_SRC") is not a disk image qemu-img can read"
+        DATA_GB=$(( ( $(qemu-img info -U --output=json "$DATA_SRC" | jq -r '."virtual-size"') + 1073741823 ) / 1073741824 ))
+        msg "Data disk image: $(basename "$DATA_SRC") ($DATA_FMT, $DATA_GB GB)"
+    fi
+
+    # --- size
+    local dram=4G dcpu=2
+    [[ $KIND == windows ]] && dram=8G dcpu=4
+    local RAM_MB CPUS DISK_GB GROW=no
+    while :; do [[ -n $RAM ]] || ask RAM "How much RAM? (for example 8G or 4096M)" "$dram"
+        RAM_MB=$(to_mb "$RAM") && (( RAM_MB >= 512 )) && break; msg "Please give a size like 8G."; RAM=
+        (( INTERACTIVE )) || die "bad --ram"; done
+    while :; do [[ -n $CPUS_IN ]] || ask CPUS_IN "How many CPU cores?" "$dcpu"
+        [[ $CPUS_IN =~ ^[0-9]+$ ]] && (( CPUS_IN >= 1 )) && { CPUS=$CPUS_IN; break; }; msg "Please give a whole number."; CPUS_IN=
+        (( INTERACTIVE )) || die "bad --cpus"; done
+    while :; do
+        if [[ -z $DISK_IN ]]; then
+            if (( INTERACTIVE )); then
+                msg "The system disk in the image is $SRC_GB GB. It can be made bigger (the partition inside is grown too), never smaller."
+                ask DISK_IN "System disk size" "${SRC_GB}G"
+            else DISK_IN=${SRC_GB}G; fi
+        fi
+        DISK_GB=$(to_gb "$DISK_IN") && (( DISK_GB >= SRC_GB )) && break
+        msg "Please give a size like 200G, at least ${SRC_GB}G."; DISK_IN=
+        (( INTERACTIVE )) || die "bad --disk (at least ${SRC_GB}G)"
+    done
+    (( DISK_GB > SRC_GB )) && GROW=yes
+    check_resources "$RAM_MB" "$CPUS" "$(( DISK_GB + DATA_GB ))"
+    # The copy takes about as much room as the data in the images (+ unpacked files).
+    local need_gb free_gb
+    local data_kb=0
+    [[ -n $DATA_SRC ]] && data_kb=$(du -k "$DATA_SRC" | cut -f1)
+    need_gb=$(( ( $(du -k "$SRC" | cut -f1) + data_kb ) / 1048576 + 5 ))
+    free_gb=$(free_gb "$STORE")
+    (( ${free_gb:-0} >= need_gb )) || die "converting needs about $need_gb GB free in $STORE, but only ${free_gb:-0} GB is free"
+
+    # --- account (only used for hints and the .rdp file; nothing is changed in the system)
+    if [[ -z $USERNAME && $IMG_OS != other ]] && (( INTERACTIVE )); then
+        if [[ $KIND == windows ]]; then
+            ask USERNAME "Which Windows account do you sign in with? (for the Remote Desktop file; press Enter to skip)" " "
+        else
+            ask USERNAME "Which user do you sign in with? (for the SSH hints; press Enter to skip)" " "
+        fi
+        USERNAME=${USERNAME# }
+    fi
+
+    # --- access
+    if (( ! ALLOW_SET )); then
+        if (( INTERACTIVE )); then
+            if [[ $KIND == windows ]]; then msg "Which IP addresses may connect to this VM (Remote Desktop, remote-viewer and any port forwards)?"
+            else msg "Which IP addresses may connect to this VM (SSH, remote-viewer and any port forwards)?"; fi
+            msg "Give IPs or subnets separated by commas, for example 203.0.113.5,198.51.100.0/24."
+            while :; do ask ALLOW "Press Enter to allow everyone" "any"; valid_allow "$ALLOW" && break; done
+        else ALLOW=any; fi
+    fi
+    valid_allow "$ALLOW" || die "bad --allow"
+    ALLOW=$(split_allow "$ALLOW" | paste -sd, -)
+    while :; do
+        if [[ -z $AUTOSTART ]]; then
+            if (( INTERACTIVE )); then ask AUTOSTART "Start this VM automatically whenever this server starts or restarts? (yes or no)" "yes"
+            else AUTOSTART=yes; fi
+        fi
+        case ${AUTOSTART,,} in y|yes|on|true|1) AUTOSTART=yes; break ;; n|no|off|false|0) AUTOSTART=no; break ;; esac
+        msg "Please answer yes or no."; AUTOSTART=
+        (( INTERACTIVE )) || die "bad --autostart (use yes or no)"
+    done
+    while :; do
+        if (( ! OWNER_SET )) && (( INTERACTIVE )); then
+            ask OWNER "Which server user owns this VM and may take and restore its snapshots? Leave empty for root only" ""
+        fi
+        [[ ${OWNER,,} == none ]] && OWNER=
+        [[ -z $OWNER ]] || id -u "$OWNER" >/dev/null 2>&1 && break
+        msg "There is no user called $OWNER on this server."; OWNER=; OWNER_SET=0
+        (( INTERACTIVE )) || die "bad --owner (no such user)"
+    done
+    local DATA_DISKS=
+    (( DATA_GB > 0 )) && DATA_DISKS="data1:$DATA_GB"
+
+    # --- reserve (as in create)
+    local OS="import-$IMG_OS" MODE=import IP MAC SPICE_PORT SPICE_PASS RDP_PORT= SSH_PORT=
+    local DISK="$STORE/disks/$NAME.qcow2" SEED= STATUS=creating CREATED
+    local IMPORT_FROM=$IMAGE IMPORT_DRV IMPORT_NVDA=$IMG_NVDA IMPORT_GROW=$GROW
+    case $CONVERT/$BUS in v2v/*) IMPORT_DRV=v2v ;; */sata) IMPORT_DRV=compat ;; *) IMPORT_DRV=kept ;; esac
+    [[ $IMG_OS == windows && $NVDA_WANT == no && $IMG_NVDA == no ]] && IMPORT_NVDA=skip
+    CREATED=$(date -Is)
+    step "Reserving an address and ports"
+    exec 9>"$CONF_DIR/.lock"
+    flock -n 9 || { msg "Another vmctl command is busy; waiting for it to finish"; flock 9; }
+    vm_exists "$NAME" && die "a VM called $NAME was just created by someone else"
+    IP=$(next_ip); msg "Private address: $IP"
+    MAC=$(make_mac "$NAME"); msg "Network card address: $MAC"
+    SPICE_PORT=$(next_port "$SPICE_BASE"); SPICE_PASS=$(rand_pass 12)
+    msg "remote-viewer (SPICE) port: $SPICE_PORT"
+    if [[ $KIND == windows ]]; then RDP_PORT=$(next_port "$RDP_BASE"); msg "Remote Desktop port: $RDP_PORT"
+    else SSH_PORT=$(next_port "$SSH_BASE"); msg "SSH port: $SSH_PORT"; fi
+    save_vm "$NAME"
+    {
+        echo "# proto hostport guestport allowed-sources label"
+        [[ -n $RDP_PORT ]] && { echo "tcp $RDP_PORT 3389 $ALLOW rdp"; echo "udp $RDP_PORT 3389 $ALLOW rdp"; }
+        [[ -n $SSH_PORT ]] && echo "tcp $SSH_PORT 22 $ALLOW ssh"
+    } >"$(vm_fwd "$NAME")"
+    chmod 600 "$(vm_fwd "$NAME")"
+    CREATE_PENDING=$NAME
+    flock -u 9
+
+    step "Summary"
+    msg "Name: $NAME"
+    msg "Image: $IMAGE"
+    msg "System: $OS_LABEL"
+    msg "RAM: $((RAM_MB / 1024)) GB, cores: $CPUS, system disk: $DISK_GB GB$( [[ $GROW == yes ]] && echo " (grown from $SRC_GB GB)")"
+    case $IMPORT_DRV in
+        v2v)    msg "Conversion: virt-v2v adds VirtIO drivers and the guest agent to the copy" ;;
+        kept)   msg "Conversion: copied as it is (VirtIO drivers and the guest agent are already there)" ;;
+        compat) msg "Conversion: copied as it is, started in compatibility mode (SATA disk, e1000e network card)" ;;
+    esac
+    if [[ -n $DATA_SRC ]]; then msg "Data disk: $(basename "$DATA_SRC"), $DATA_GB GB, attached as it is"; else msg "Data disk: none"; fi
+    [[ $KIND == windows ]] && case $IMPORT_NVDA in
+        yes)  msg "NVDA: already on the image, not installed again" ;;
+        no)   msg "NVDA: installed after the first start" ;;
+        skip) msg "NVDA: not installed (--nvda no)" ;;
+    esac
+    msg "Private address: $IP"
+    msg "remote-viewer (SPICE) port: $SPICE_PORT"
+    [[ -n $RDP_PORT ]] && msg "Remote Desktop port: $RDP_PORT"
+    [[ -n $SSH_PORT ]] && msg "SSH port: $SSH_PORT"
+    msg "Starts automatically with the server: $AUTOSTART"
+    msg "Allowed to connect: $ALLOW"
+    msg "The image you gave is not changed."
+    (( YES )) || confirm "Import this VM?" || die "cancelled"
+
+    # --- convert
+    local VIRTIO_ISO="$STORE/isos/virtio-win.iso"
+    [[ $KIND == windows ]] && { step "Getting the VirtIO driver disc"; download "$VIRTIO_URL" "$VIRTIO_ISO"; }
+    step "Converting the system disk"
+    if [[ $CONVERT == v2v ]] && ! v2v_convert "$SRC" "$NAME" "$VIRTIO_ISO"; then
+        if [[ $IMG_OS == windows && $IMG_VIRTIO != yes ]]; then
+            warn "virt-v2v could not convert this Windows (see the lines above)."
+            msg "Windows can still be started in compatibility mode (SATA disk, e1000e network card), without VirtIO drivers."
+            confirm "Start it in compatibility mode?" || die "cancelled"
+        else
+            warn "virt-v2v could not convert it (see the lines above); copying it as it is, in compatibility mode."
+        fi
+        CONVERT=copy BUS=sata NIC=e1000e IMPORT_DRV=compat
+        set_env "$NAME" IMPORT_DRV compat
+    fi
+    if [[ $CONVERT == copy ]]; then
+        msg "Copying $(basename "$SRC") to a new system disk ($DISK)"
+        copy_disk "$SRC" "$DISK"
+        [[ $IMG_HIBER == yes ]] || sparsify_disk "$DISK" "system disk"
+    fi
+    # Linux without the guest agent: install it into the copy (needs internet).
+    if [[ $IMG_OS == linux && $IMG_QGA != yes ]]; then
+        msg "Installing the QEMU guest agent into the copy (from the system's own package sources)"
+        if LIBGUESTFS_BACKEND=direct virt-customize -q -a "$DISK" --install qemu-guest-agent \
+               --run-command 'systemctl enable qemu-guest-agent 2>/dev/null || true' >"$IMPORT_WORK/customize.log" 2>&1; then
+            msg "  Guest agent installed."
+        else
+            warn "the guest agent could not be installed into the copy; install qemu-guest-agent inside the VM later"
+            tail -n 3 "$IMPORT_WORK/customize.log" | sed 's/^/  /' >&2 || true
+        fi
+    fi
+    if [[ $GROW == yes ]]; then
+        msg "Growing the system disk to $DISK_GB GB (the partition inside is grown after the first start)"
+        qemu-img resize -q "$DISK" "${DISK_GB}G"
+    fi
+    if [[ -n $DATA_SRC ]]; then
+        msg "Copying the data disk image $(basename "$DATA_SRC") ($(data_disk_path "$NAME" data1))"
+        copy_disk "$DATA_SRC" "$(data_disk_path "$NAME" data1)"
+        sparsify_disk "$(data_disk_path "$NAME" data1)" "data disk"
+    fi
+    rm -rf -- "$IMPORT_WORK"; IMPORT_WORK=
+
+    # --- record + network + firewall
+    STATUS=importing
+    save_vm "$NAME"
+    msg "Reserving private address $IP for network card $MAC"
+    "${VIRSH[@]}" net-update "$NET_NAME" add-last ip-dhcp-host \
+        "<host mac='$MAC' name='$NAME' ip='$IP'/>" --live --config >/dev/null
+    msg "Opening the firewall for port $SPICE_PORT (remote-viewer)${RDP_PORT:+ and $RDP_PORT (Remote Desktop)}${SSH_PORT:+ and $SSH_PORT (SSH)}, allowed: $ALLOW"
+    fw_vm_add "$NAME"
+    apply_forwards
+
+    # --- define
+    local osi
+    case $IMG_OS in
+        windows) osi=$(pick_osinfo $IMG_OSINFO win11 win10 win8.1 win7) ;;
+        linux)   osi=$(pick_osinfo $IMG_OSINFO) ;;
+        *)       osi=detect=on,require=off ;;
+    esac
+    local args=(--connect qemu:///system --name "$NAME" --memory "$RAM_MB" --vcpus "$CPUS"
+                --cpu host-passthrough --machine q35 --osinfo "$osi"
+                --network "network=$NET_NAME,model=$NIC,mac=$MAC"
+                --graphics "spice,listen=0.0.0.0,port=$SPICE_PORT,password=$SPICE_PASS,defaultMode=insecure,image.compression=auto_glz"
+                --sound ich9 --channel spicevmc
+                --channel unix,target.type=virtio,name=org.qemu.guest_agent.0
+                --memballoon virtio --rng /dev/urandom
+                --disk "path=$DISK,format=qcow2,bus=$BUS,cache=none,discard=unmap,boot.order=1"
+                --import --noautoconsole)
+    if [[ $FW == uefi ]]; then args+=(--boot uefi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no)
+    else args+=(--boot hd); fi
+    if [[ $KIND == windows ]]; then
+        args+=(--video qxl --disk "path=$VIRTIO_ISO,device=cdrom,bus=sata,readonly=on")
+        [[ $FW == uefi ]] && args+=(--tpm emulator,model=tpm-crb,version=2.0)
+    elif [[ $IMG_OS == linux ]]; then
+        args+=(--video virtio --console pty,target.type=serial)
+    else
+        args+=(--video qxl --console pty,target.type=serial)
+    fi
+    [[ -n $DATA_SRC ]] && args+=(--disk "path=$(data_disk_path "$NAME" data1),format=qcow2,bus=$BUS,cache=none,discard=unmap,serial=vmctl-data1")
+    step "Creating the VM"
+    msg "Defining the VM: $( [[ $FW == uefi ]] && echo UEFI || echo BIOS), $CPUS cores, $((RAM_MB / 1024)) GB RAM, sound, $( [[ $BUS == sata ]] && echo "SATA disk, e1000e network card" || echo "VirtIO disk and network")"
+    [[ $KIND == windows ]] && msg "The VirtIO driver disc is attached until vmctl has added the remaining drivers"
+    local xml; xml=$(mktemp)
+    if ! virt-install "${args[@]}" --print-xml >"$xml" \
+        || ! sed -i -e 's/ tlsPort="-1"//' "$xml" \
+        || ! "${VIRSH[@]}" define "$xml" >/dev/null; then
+        rm -f "$xml"
+        die "creating the VM failed"
+    fi
+    rm -f "$xml"
+    if [[ $AUTOSTART == yes ]]; then
+        msg "Turning on automatic start: $NAME will start whenever this server starts"
+        "${VIRSH[@]}" autostart "$NAME" >/dev/null
+    else
+        "${VIRSH[@]}" autostart --disable "$NAME" >/dev/null
+    fi
+    msg "Starting the VM"
+    "${VIRSH[@]}" start "$NAME" >/dev/null || die "starting the VM failed"
+    CREATE_PENDING=; trap - EXIT
+    msg "Writing the remote-viewer connection file ($(vm_vv "$NAME"))"
+    write_vv "$NAME"
+    if [[ $KIND == windows ]]; then
+        msg "Writing the Remote Desktop connection file ($(vm_rdp "$NAME"))"
+        write_rdp "$NAME" || true
+    fi
+    msg "Starting the import helper: it finishes setting up $NAME in the background, even if you close this terminal"
+    start_import_helper "$NAME"
+
+    step "VM $NAME imported"
+    cmd_info "$NAME"
+    msg ""
+    if [[ $KIND == windows ]]; then
+        msg "Windows is starting on its new hardware. The first start can take a few minutes and restart once"
+        msg "while Windows sets up the new devices."
+        msg "Then vmctl turns on Remote Desktop$( [[ $IMPORT_NVDA == no ]] && echo ", adds the remaining VirtIO drivers and installs NVDA" || echo " and adds the remaining VirtIO drivers")."
+    else
+        msg "The system is starting. When the guest agent answers, vmctl finishes the setup."
+    fi
+    msg "Follow it from any terminal with: vmctl progress $NAME"
+    msg ""
+    want_watch "$NAME" "the first start" "vmctl progress $NAME" "Setup carries on by itself." && cmd_progress "$NAME"
+    return 0
+}
+
+# An ISO is an install or live disc, not a disk with a system on it: hand it
+# to vmctl create, which installs from it.
+import_iso() {   # import_iso FILE [NAME]
+    local f=$1 name=${2-} mnt win=0 c
+    mnt=$(mktemp -d)
+    if mount -o loop,ro "$f" "$mnt" 2>/dev/null; then
+        [[ -f $mnt/sources/install.wim || -f $mnt/sources/install.esd || -f $mnt/sources/install.swm ]] && win=1
+        umount "$mnt"
+    fi
+    rmdir "$mnt"
+    msg "$(basename "$f") is a disc image (ISO): an installer or live disc, not a disk with a system already on it."
+    if (( win )); then
+        msg "It is a Windows installation disc. vmctl create installs Windows from it fully by itself:"
+        msg "VirtIO drivers, guest agent, Remote Desktop and NVDA."
+        (( INTERACTIVE )) || die "use: vmctl create --iso-path $f"
+        menu c "What do you want to do?" "Install Windows from it with vmctl create" "Cancel"
+        (( c == 1 )) || die "cancelled"
+        exec "$SELF" create --iso-path "$f" ${name:+--name "$name"}
+    fi
+    msg "vmctl can make a VM that starts from this disc, with a new empty system disk to install onto."
+    (( INTERACTIVE )) || die "use: vmctl create --os linux-iso --distro custom --iso-path $f"
+    menu c "What do you want to do?" "Start it as an installer or live disc with vmctl create" "Cancel"
+    (( c == 1 )) || die "cancelled"
+    exec "$SELF" create --os linux-iso --distro custom --iso-path "$f" ${name:+--name "$name"}
+}
+
+# v2v_convert SRC NAME VIRTIO_ISO: virt-v2v into <store>/disks/NAME.qcow2.
+# Prints virt-v2v's own step lines as they happen, and the size written while
+# it copies. Returns 1 when it failed (its last lines are printed).
+v2v_convert() {
+    local src=$1 name=$2 virtio=$3 out="$IMPORT_WORK/v2v" log="$IMPORT_WORK/v2v.log" pid seen=0 n line last=0
+    mkdir -p "$out"
+    msg "virt-v2v is converting a copy: adding VirtIO drivers and the guest agent. This takes 5 to 30 minutes."
+    VIRTIO_WIN=$virtio LIBGUESTFS_BACKEND=direct virt-v2v -i disk "$src" -o local -os "$out" -of qcow2 -on "$name" \
+        </dev/null >"$log" 2>&1 &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 5
+        n=$(wc -l <"$log")
+        if (( n > seen )); then
+            while IFS= read -r line; do
+                line=${line//$'\r'/}
+                # virt-v2v's steps look like "[  12.3] Inspecting the source"
+                [[ $line =~ ^\[\ *[0-9.]+\]\ (.*)$ ]] && msg "  ${BASH_REMATCH[1]}"
+                [[ $line == *"warning:"* ]] && msg "  $line"
+            done < <(sed -n "$((seen + 1)),${n}p" "$log")
+            seen=$n
+        fi
+        if [[ -f $out/$name-sda ]] && (( SECONDS - last >= 30 )); then
+            msg "  $(disk_used "$out/$name-sda") written so far"
+            last=$SECONDS
+        fi
+    done
+    if ! wait "$pid" || [[ ! -f $out/$name-sda ]]; then
+        tr '\r' '\n' <"$log" | grep -v '^\s*$' | grep -v '%' | tail -n 8 | sed 's/^/  /' >&2 || true
+        return 1
+    fi
+    mv "$out/$name-sda" "$STORE/disks/$name.qcow2"
+    msg "  Converted ($(disk_used "$STORE/disks/$name.qcow2") on the server)."
+}
+
+# sparsify_disk FILE WHAT: give back the space of deleted files inside an
+# imported disk, so the qcow2 only takes what the system really uses and grows
+# from there, like a new disk. (A copied PC disk still holds old data in its
+# free space.) Not fatal when it cannot (unknown or hibernated filesystem).
+sparsify_disk() {
+    local f=$1 what=$2 before t0=$SECONDS
+    before=$(disk_used "$f")
+    msg "Freeing the unused space in the $what ($before on the server now; this can take a few minutes)"
+    if LIBGUESTFS_BACKEND=direct virt-sparsify -q --in-place "$f" >"$f.sparsify.log" 2>&1; then
+        msg "  Done in $(( SECONDS - t0 )) seconds: it takes $(disk_used "$f") on the server now and grows only as data is written."
+    else
+        msg "  Could not free the unused space (it still works; it takes $(disk_used "$f"))."
+    fi
+    rm -f "$f.sparsify.log"
+}
+
+start_import_helper() {
+    systemctl reset-failed "vmctl-install-$1" >/dev/null 2>&1 || true
+    systemctl is-active -q "vmctl-install-$1" && return 0
+    systemd-run --quiet --unit "vmctl-install-$1" --description "vmctl: finish importing $1" \
+        "$SELF" _finish-import "$1"
+}
+
+# PowerShell run through the guest agent after the first start of an imported
+# Windows: VirtIO drivers from the driver disc, Remote Desktop, power settings,
+# data disks online. Prints plain lines; the last one starts with "RESULT ".
+import_windows_ps() {
+    cat <<'EOF'
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Continue'
+New-Item -ItemType Directory -Force -Path C:\vmctl | Out-Null
+$os = Get-CimInstance Win32_OperatingSystem
+$b = [int]$os.BuildNumber
+if ($os.ProductType -eq 1) {
+    $dir = if ($b -ge 22000) { 'w11' } elseif ($b -ge 10240) { 'w10' } elseif ($b -ge 9600) { 'w8.1' } elseif ($b -ge 9200) { 'w8' } else { 'w7' }
+} else {
+    $dir = if ($b -ge 26100) { '2k25' } elseif ($b -ge 20348) { '2k22' } elseif ($b -ge 17763) { '2k19' } elseif ($b -ge 14393) { '2k16' } elseif ($b -ge 9600) { '2k12R2' } else { '2k12' }
+}
+$cd = Get-PSDrive -PSProvider FileSystem | Where-Object { Test-Path (Join-Path $_.Root 'virtio-win-guest-tools.exe') } | Select-Object -First 1
+$drvOk = $false
+if ($cd) {
+    $infs = @()
+    foreach ($d in Get-ChildItem $cd.Root -Directory) {
+        foreach ($try in @($dir, 'w10')) {
+            $p = Join-Path $d.FullName "$try\amd64"
+            if (Test-Path $p) { $infs += Get-ChildItem $p -Filter *.inf; break }
+        }
+    }
+    "Adding VirtIO drivers for $dir from drive $($cd.Name): ($($infs.Count) packages)"
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher', 'LocalMachine')
+    $store.Open('ReadWrite')
+    $infs | ForEach-Object { Get-ChildItem $_.DirectoryName -Filter *.cat } | ForEach-Object { (Get-AuthenticodeSignature $_.FullName).SignerCertificate } |
+        Where-Object { $_ } | Sort-Object Thumbprint -Unique | ForEach-Object { $store.Add($_) }
+    $store.Close()
+    foreach ($i in $infs) { pnputil /add-driver $i.FullName /install | Out-Null }
+    $drvOk = $true
+    "VirtIO drivers added (network, memory balloon, serial, input, display and the rest)"
+} else { "WARNING: the VirtIO driver disc was not found; drivers were not added" }
+
+$ed = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID
+$rdp = 'on'
+if ($ed -like 'Core*') {
+    $rdp = 'not available (Windows Home)'
+    "Windows Home has no Remote Desktop; use remote-viewer to reach it"
+} else {
+    Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+    Enable-NetFirewallRule -Group '@FirewallAPI.dll,-28752' -ErrorAction SilentlyContinue
+    Set-Service TermService -StartupType Manual -ErrorAction SilentlyContinue
+    "Remote Desktop is turned on and allowed through the Windows firewall"
+}
+powercfg /change standby-timeout-ac 0
+powercfg /change hibernate-timeout-ac 0
+powercfg /change monitor-timeout-ac 0
+# No hibernation/fast startup: a shut-down VM must have its disks fully closed
+# (snapshots, and imports of this VM later).
+powercfg /hibernate off
+"Sleep, hibernation and Fast Startup are turned off"
+Get-Disk | Where-Object { $_.IsOffline -or $_.IsReadOnly } | ForEach-Object {
+    Set-Disk -Number $_.Number -IsOffline $false -ErrorAction SilentlyContinue
+    Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction SilentlyContinue
+    "Brought disk $($_.Number) online ($([math]::Round($_.Size / 1GB)) GB)"
+}
+Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | ForEach-Object {
+    "Drive $($_.DriveLetter): $($_.FileSystemLabel) $([math]::Round($_.Size / 1GB)) GB"
+}
+"RESULT drivers=$drvOk rdp=$rdp"
+EOF
+}
+
+# PowerShell: grow C: into a bigger imported disk. On a PC image C: is often
+# followed by the Windows Recovery partition, which leaves C: no room to grow.
+# Then, as Microsoft documents, Recovery is turned off (its files go into C:),
+# its partition removed, C: grown, and Recovery turned on again inside C:.
+import_expand_ps() {
+    cat <<'EOF2'
+$ProgressPreference = 'SilentlyContinue'
+$c = Get-Partition -DriveLetter C
+$max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax
+if ($max - $c.Size -lt 100MB) {
+    $after = @(Get-Partition -DiskNumber $c.DiskNumber | Where-Object { $_.Offset -gt $c.Offset } | Sort-Object Offset)
+    if ($after.Count -eq 1 -and ($after[0].GptType -eq '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}' -or $after[0].MbrType -eq 39)) {
+        "The Windows Recovery partition sits right after C:; moving Recovery into C: so C: can grow"
+        reagentc /disable | Out-Null
+        Remove-Partition -DiskNumber $c.DiskNumber -PartitionNumber $after[0].PartitionNumber -Confirm:$false
+        Update-HostStorageCache
+        $max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax
+        reagentc /enable | Out-Null
+        $re = (reagentc /info | Select-String 'Windows RE status').ToString().Split(':')[-1].Trim()
+        "Windows Recovery is now inside C: (status: $re)"
+    }
+}
+if ($max - $c.Size -ge 100MB) {
+    Resize-Partition -DriveLetter C -Size $max
+    "Drive C: is now $([math]::Round((Get-Partition -DriveLetter C).Size / 1GB)) GB"
+} else {
+    "Drive C: could not grow: another partition comes after it. Use Disk Management, or leave the extra space unused"
+}
+"RESULT grow"
+EOF2
+}
+
+# PowerShell: NVDA, only when it is not there yet; and "start NVDA after I
+# sign in" for every account on this Windows. Last line starts with "RESULT ".
+import_nvda_ps() {
+    cat <<'EOF'
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Continue'
+function Report([string]$m) { Write-Output $m }
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+New-Item -ItemType Directory -Force -Path C:\vmctl | Out-Null
+$have = (Test-Path "${env:ProgramFiles(x86)}\NVDA\nvda.exe") -or (Test-Path "$env:ProgramFiles\NVDA\nvda.exe")
+if ($have) {
+    "NVDA is already installed; it is left as it is"
+    "RESULT nvda=already"
+    exit 0
+}
+Report "Waiting for the network"
+$net = $false
+for ($i = 0; $i -lt 60 -and -not $net; $i++) {
+    try { Resolve-DnsName api.nvaccess.org -ErrorAction Stop | Out-Null; $net = $true } catch { Start-Sleep 5 }
+}
+if (-not $net) { Report "WARNING: no internet connection after 5 minutes" }
+EOF
+    ps_nvda_download | sed '/STAGE 5\/6/d'
+    cat <<'EOF'
+if ($nvdaOk) {
+    # Every existing account: start NVDA after signing in.
+    $acc = 'Software\Microsoft\Windows NT\CurrentVersion\Accessibility'
+    $at = (Get-ItemProperty "HKLM:\$acc" -ErrorAction SilentlyContinue).Configuration
+    if (-not $at) { $at = 'nvda_nvda_v1' }
+    Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special -and $_.LocalPath } | ForEach-Object {
+        $sid = $_.SID; $hive = Join-Path $_.LocalPath 'NTUSER.DAT'
+        if (Test-Path "Registry::HKEY_USERS\$sid") {
+            & reg.exe add "HKU\$sid\$acc" /v Configuration /t REG_SZ /d $at /f | Out-Null
+        } elseif (Test-Path $hive) {
+            & reg.exe load "HKU\vmctlUser" $hive | Out-Null
+            & reg.exe add "HKU\vmctlUser\$acc" /v Configuration /t REG_SZ /d $at /f | Out-Null
+            [gc]::Collect()
+            & reg.exe unload "HKU\vmctlUser" | Out-Null
+        }
+        "NVDA starts after sign-in for $(Split-Path $_.LocalPath -Leaf)"
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue C:\vmctl\nvda-setup.exe
+    "RESULT nvda=installed"
+} else { "RESULT nvda=failed" }
+EOF
+}
+
+# import_guest_ps NAME SECONDS SCRIPT: run PowerShell in the VM until it gets
+# as far as its RESULT line. Windows may still restart once or twice after
+# its first start on new hardware, which cuts a run off; then it waits for
+# the guest agent again and retries (up to 6 times). Prints the output.
+import_guest_ps() {
+    local name=$1 tmo=$2 script=$3 out= try j
+    for (( try = 1; try <= 6; try++ )); do
+        for (( j = 0; j < 60; j++ )); do agent_up "$name" && break; sleep 5; done
+        sleep 30   # let Windows settle (services still starting, or a restart coming)
+        agent_up "$name" || continue
+        out=$(guest_exec "$name" "$tmo" powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand "$(ps_encode <<<"$script")" 2>&1) || true
+        grep -q '^RESULT ' <<<"$(tr -d '\r' <<<"$out")" && break
+        (( try < 6 )) && event "$name" "Windows did not finish that step (it may have restarted); trying again (try $((try + 1)) of 6)"
+    done
+    printf '%s\n' "$out"
+}
+
+# Runs under systemd-run after an import: waits for the guest agent, then
+# finishes the setup inside the VM. Everything it does goes to the events log.
+cmd_finish_import() {
+    local name=$1 i up=0 restarts=0 out line res drv= rdp= nv= t src
+    load_vm "$name"
+    event "$name" "Import helper started: waiting for the guest agent in the VM to answer (up to 30 minutes)"
+    for (( i = 0; i < 360; i++ )); do
+        if agent_up "$name"; then up=1; break; fi
+        if [[ $(vm_state "$name") == "shut off" ]]; then
+            if (( restarts >= 3 )); then event "$name" "The VM keeps powering off; giving up. Look with remote-viewer: vmctl viewer $name"; break; fi
+            restarts=$((restarts + 1))
+            event "$name" "The VM powered off during its first start; starting it again"
+            "${VIRSH[@]}" start "$name" >/dev/null 2>&1 || true
+        fi
+        (( i > 0 && i % 24 == 0 )) && event "$name" "Still waiting for the guest agent ($(( i / 12 )) minutes so far)"
+        sleep 5
+    done
+    if (( ! up )); then
+        if [[ $KIND == windows ]]; then
+            res="guest agent did not answer, so Remote Desktop and NVDA were not set up. Look with remote-viewer (vmctl viewer $name)"
+        else
+            res="guest agent did not answer; install qemu-guest-agent in the VM"
+        fi
+        event "$name" "Import result: $res"
+        set_env "$name" SETUP_RESULT "$res"; set_status "$name" ready
+        return 0
+    fi
+    event "$name" "The guest agent answers"
+    if [[ $KIND == windows ]]; then
+        # virt-v2v's first-boot scripts (guest agent, driver setup) may still
+        # be running and can restart Windows: wait until they are done.
+        if [[ $IMPORT_DRV == v2v ]]; then
+            event "$name" "Waiting for Windows to finish its first-boot setup from the conversion"
+            for (( i = 0; i < 120; i++ )); do
+                out=$(guest_exec "$name" 30 cmd.exe /c 'dir /b "C:\Program Files\Guestfs\Firstboot\scripts" 2>nul' 2>/dev/null | tr -d '\r') || true
+                agent_up "$name" && [[ -z ${out//[[:space:]]/} ]] && break
+                sleep 10
+            done
+            sleep 20
+            for (( i = 0; i < 60; i++ )); do agent_up "$name" && break; sleep 5; done
+        fi
+        event "$name" "Turning on Remote Desktop and adding the remaining VirtIO drivers"
+        out=$(import_guest_ps "$name" 900 "$(import_windows_ps)")
+        while IFS= read -r line; do
+            line=$(tr -cd '[:print:]' <<<"$line")
+            [[ -z $line || $line == '#< CLIXML'* || $line == '<Objs '* ]] && continue
+            if [[ $line == RESULT* ]]; then
+                [[ $line =~ drivers=([A-Za-z]+) ]] && drv=${BASH_REMATCH[1]}
+                [[ $line =~ rdp=(.*)$ ]] && rdp=${BASH_REMATCH[1]}
+            else event "$name" "$line"; fi
+        done <<<"$out"
+        if [[ $IMPORT_NVDA == yes ]]; then
+            nv=already; event "$name" "NVDA is already on the image; not installing it"
+        elif [[ $IMPORT_NVDA == skip ]]; then
+            nv=skipped
+        else
+            event "$name" "Downloading and installing NVDA in Windows"
+            out=$(import_guest_ps "$name" 1800 "$(import_nvda_ps)")
+            while IFS= read -r line; do
+                line=$(tr -cd '[:print:]' <<<"$line")
+                [[ -z $line || $line == '#< CLIXML'* || $line == '<Objs '* ]] && continue
+                if [[ $line == RESULT* ]]; then [[ $line =~ nvda=([a-z]+) ]] && nv=${BASH_REMATCH[1]}
+                else event "$name" "$line"; fi
+            done <<<"$out"
+            [[ -n $nv ]] || nv=failed
+        fi
+        if [[ $IMPORT_GROW == yes ]]; then
+            event "$name" "Growing drive C: into the extra disk space"
+            out=$(import_guest_ps "$name" 900 "$(import_expand_ps)")
+            while IFS= read -r line; do
+                line=$(tr -cd '[:print:]' <<<"$line")
+                [[ -z ${line// } || $line == RESULT* || $line == '#< CLIXML'* || $line == '<Objs '* ]] || event "$name" "$line"
+            done <<<"$out"
+        fi
+        # The driver disc is not needed any more.
+        while read -r t src; do
+            [[ -n $t && $src == *virtio-win* ]] || continue
+            "${VIRSH[@]}" change-media "$name" "$t" --eject --live --config >/dev/null 2>&1 \
+                || "${VIRSH[@]}" change-media "$name" "$t" --eject --config >/dev/null 2>&1 || true
+            event "$name" "Ejected the VirtIO driver disc"
+        done < <("${VIRSH[@]}" domblklist "$name" --details | awk '$2=="cdrom" {print $3, $4}')
+        case $nv in
+            already)   nv="already on the image" ;;
+            installed) nv="installed by vmctl" ;;
+            skipped)   nv="not installed (--nvda no)" ;;
+            *)         nv="could NOT be installed (install it from https://www.nvaccess.org/download/)" ;;
+        esac
+        res="Remote Desktop: ${rdp:-unknown}; VirtIO drivers: $( [[ $drv == True ]] && echo added || echo "not added (see vmctl info)"); NVDA: $nv"
+    else
+        if [[ $IMPORT_GROW == yes ]]; then
+            event "$name" "Growing the root partition into the extra disk space"
+            out=$(DATA_DISKS=; expand_in_guest "$name" 2>&1) || true
+            while IFS= read -r line; do [[ -n ${line// } ]] && event "$name" "${line#  }"; done <<<"$out"
+        fi
+        out=$(guest_exec "$name" 30 /bin/sh -c 'systemctl is-active ssh sshd 2>/dev/null | grep -qx active && echo yes || echo no' 2>/dev/null) || true
+        if [[ $out == *yes* ]]; then res="guest agent answers; SSH server running"
+        else res="guest agent answers; no SSH server running in the VM (install openssh-server for the SSH port)"; fi
+        [[ -n ${DATA_DISKS:-} ]] && event "$name" "The data disk is attached as it was in the image (inside the VM: /dev/disk/by-id/virtio-vmctl-data1); it was not formatted"
+    fi
+    set_env "$name" SETUP_RESULT "$res"
+    set_status "$name" ready
+    event "$name" "Import finished. $res"
+}
+
+# vmctl progress for an import: read out what the helper does and what is on
+# the screen until it has finished.
+import_progress() {
+    local name=$1 st start last_ocr=0 last_beat now
+    trap 'echo; msg "Stopped watching. Setup carries on by itself. Watch again with: vmctl progress $name"; exit 0' INT
+    msg "Following the first start of $name. Press Ctrl+C to stop watching; setup keeps going."
+    msg "Text on the VM's screen is read out when it changes."
+    ensure_ocr || true
+    reset_screen_state
+    EV_SEEN=0
+    start=$(date -d "$CREATED" +%s 2>/dev/null || date +%s); last_beat=$(date +%s)
+    while :; do
+        show_events "$name"
+        now=$(date +%s)
+        if (( now - last_ocr >= 15 )) && [[ $(vm_state "$name") == running ]]; then
+            local before=$LAST_SCREEN
+            report_screen "$name"
+            [[ $LAST_SCREEN != "$before" ]] && last_beat=$now
+            last_ocr=$now
+        fi
+        st=$(sed -n 's/^STATUS=//p' "$(vm_env "$name")")
+        if [[ $st != importing ]]; then
+            show_events "$name"
+            load_vm "$name"
+            msg ""
+            msg "Import of $name has finished after $(( (now - start) / 60 )) minutes."
+            msg "Result: ${SETUP_RESULT:-unknown}"
+            local kind; kind=$(login_kind "$LAST_TXT")
+            print_connect_hint "$name" "${kind:-network}"
+            break
+        fi
+        if (( now - last_beat >= 120 )); then
+            msg "  Still working: $(( (now - start) / 60 )) minutes so far, VM is $(vm_state "$name")."
+            last_beat=$now
+        fi
+        sleep 5
+    done
+    trap - INT
 }
 
 # ---------------------------------------------------------------- screen reading
@@ -3879,7 +5048,16 @@ cmd_info() {
     load_vm "$name"
     msg "$name ($OS_LABEL): $(vm_state "$name"), install status $STATUS"
     msg "  RAM $((RAM_MB / 1024)) GB, $CPUS cores, disk $DISK_GB GB ($(disk_used "$DISK") used on the server), private address $IP"
-    [[ -n ${SETUP_RESULT:-} ]] && msg "  Windows setup: $SETUP_RESULT"
+    if [[ ${MODE-} == import ]]; then
+        msg "  Imported from: ${IMPORT_FROM:-?}"
+        case ${IMPORT_DRV-} in
+            v2v)    msg "  Drivers: VirtIO drivers and guest agent added by virt-v2v" ;;
+            kept)   msg "  Drivers: VirtIO drivers were already in the image" ;;
+            compat) msg "  Drivers: compatibility mode (SATA disk, e1000e network card)" ;;
+        esac
+        [[ -n ${SETUP_RESULT:-} ]] && msg "  Import: $SETUP_RESULT"
+        [[ $STATUS == importing ]] && msg "  Setup after the first start is still running (follow it with: vmctl progress $name)"
+    elif [[ -n ${SETUP_RESULT:-} ]]; then msg "  Windows setup: $SETUP_RESULT"; fi
     case ${TINY11_BROWSER:-} in
         edge)    msg "  Browser: Edge (it was in the Tiny11 ISO)" ;;
         firefox) msg "  Browser: Firefox (Edge was removed from the Tiny11 ISO; installed from the shared folder)" ;;
@@ -3912,7 +5090,8 @@ cmd_info() {
     [[ $KIND == linux ]] && msg "  Serial console on this server: vmctl console $name"
     local d
     for d in ${DATA_DISKS:-}; do
-        if [[ $KIND == windows ]]; then msg "  Data disk ${d%%:*}: ${d#*:} GB ($(disk_used "$(data_disk_path "$name" "${d%%:*}")") used on the server, drive labelled Data in Windows)"
+        if [[ ${MODE-} == import ]]; then msg "  Data disk ${d%%:*}: ${d#*:} GB ($(disk_used "$(data_disk_path "$name" "${d%%:*}")") used on the server), copied from an image as it was"
+        elif [[ $KIND == windows ]]; then msg "  Data disk ${d%%:*}: ${d#*:} GB ($(disk_used "$(data_disk_path "$name" "${d%%:*}")") used on the server, drive labelled Data in Windows)"
         else msg "  Data disk ${d%%:*}: ${d#*:} GB ($(disk_used "$(data_disk_path "$name" "${d%%:*}")") used on the server), mounted at $(data_disk_mount "${d%%:*}")"; fi
     done
     [[ -n ${SHARE_DIR:-} ]] && msg "  Shared folder: $SHARE_DIR on this server, $(share_where)"
@@ -4695,6 +5874,7 @@ cmd_delete() {
     local d
     for d in ${DATA_DISKS:-}; do rm -f "$(data_disk_path "$name" "${d%%:*}")"; done
     rm -rf "$(snap_root "$name")"   # its snapshots lived inside the disks just removed
+    rm -rf "$STORE/import/$name"    # an import that was cut off
     # The shared folder: only ever the folder vmctl made for this VM, never
     # one the owner picked (sudo vmctl share add NAME FOLDER).
     if share_is_own "$name" && [[ -d $SHARE_DIR ]]; then
@@ -5389,11 +6569,14 @@ usage() {
 vmctl $VMCTL_VERSION - create and manage virtual machines on this server
 
   vmctl create [options]         create a VM (asks questions; see vmctl create --help)
+  vmctl import [IMAGE]           make a VM from a disk image that already has Windows or Linux on it
+                                 (.img .vmdk .vdi .vhdx .ova ...; adds VirtIO drivers, the guest agent,
+                                 Remote Desktop and NVDA when missing; see vmctl import --help)
   vmctl check                    check this server (CPU virtualization, kernel modules, software, libvirt)
                                  and fix what is missing; also runs at the start of every create
   vmctl list                     list VMs with their state and ports
   vmctl info NAME                connection details for one VM
-  vmctl progress NAME            follow a Windows install step by step (Ctrl+C stops watching)
+  vmctl progress NAME            follow a Windows install or an import step by step (Ctrl+C stops watching)
   vmctl viewer NAME              write the remote-viewer connection file (.vv)
         --out FILE               ... to this path
         --print                  ... and print it
@@ -5449,6 +6632,7 @@ main() {
     case "$cmd ${1-}" in "snapshot help"|"snapshot -h"|"snapshot --help") load_conf 2>/dev/null || true; usage_snapshot; return ;; esac
     case "$cmd ${1-}" in "share help"|"share -h"|"share --help") usage_share; return ;; esac
     case "$cmd ${1-}" in "edit help"|"edit -h"|"edit --help") usage_edit; return ;; esac
+    case "$cmd ${1-}" in "import help"|"import -h"|"import --help") usage_import; return ;; esac
     need_root
     write_default_conf
     load_conf
@@ -5459,10 +6643,11 @@ main() {
         || die "you can only use: sudo vmctl snapshot, sudo vmctl share (see: vmctl snapshot help, vmctl share help)"
     # Install anything missing before doing real work. Not at boot (apply) or
     # in the background watcher, which must never wait on a package install.
-    case $cmd in create|check) CHECK_VERBOSE=1 ;; esac
-    case $cmd in apply|_watch-install|_auto-snapshot) ;; *) ensure_deps; ensure_snapshot_timer ;; esac
+    case $cmd in create|check|import) CHECK_VERBOSE=1 ;; esac
+    case $cmd in apply|_watch-install|_finish-import|_auto-snapshot) ;; *) ensure_deps; ensure_snapshot_timer ;; esac
     case $cmd in
         create)   cmd_create "$@" ;;
+        import)   cmd_import "$@" ;;
         list|ls)  cmd_list ;;
         info)     cmd_info "${1:?usage: vmctl info NAME}" ;;
         progress|watch) cmd_progress "${1:?usage: vmctl progress NAME}" ;;
@@ -5490,6 +6675,7 @@ main() {
         share)    cmd_share "$@" ;;
         _auto-snapshot) cmd_auto_snapshot ;;
         _watch-install) cmd_watch_install "$1" ;;
+        _finish-import) cmd_finish_import "$1" ;;
         *) usage; exit 1 ;;
     esac
 }
