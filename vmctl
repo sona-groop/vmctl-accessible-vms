@@ -3503,8 +3503,13 @@ ensure_wof_plugin() {
             apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -q ntfs-3g-dev build-essential autoconf automake libtool pkg-config binutils \
                      >>/var/log/vmctl-install.log 2>&1 || { warn "could not install the build tools"; return 1; } ;;
             dnf) dnf install -y ntfs-3g-devel gcc make autoconf automake libtool pkgconf binutils >>/var/log/vmctl-install.log 2>&1 || { warn "could not install the build tools"; return 1; } ;;
+            zypper) zypper --non-interactive install ntfs-3g-devel gcc make autoconf automake libtool pkgconf binutils >>/var/log/vmctl-install.log 2>&1 || { warn "could not install the build tools"; return 1; } ;;
+            pacman) pacman -Sy --needed --noconfirm ntfs-3g base-devel autoconf automake libtool pkgconf binutils >>/var/log/vmctl-install.log 2>&1 || { warn "could not install the build tools"; return 1; } ;;
             *)   warn "install the ntfs-3g system-compression plugin yourself (https://github.com/ebiggers/ntfs-3g-system-compression)"; return 1 ;;
         esac
+        # strings comes with the build tools: ask ntfs-3g for its plugin folder again
+        dir=$( { strings "$(command -v ntfs-3g)" 2>/dev/null || true; } | sed -n 's|^Plugin path: ||p' | head -n1)
+        [[ -n $dir ]] && so=$dir/ntfs-plugin-80000017.so
         work=$(mktemp -d)
         if ! curl -fsSL -o "$work/src.tar.gz" "https://github.com/ebiggers/ntfs-3g-system-compression/archive/$WOF_COMMIT.tar.gz"; then
             rm -rf "$work"; warn "could not download the plugin's source code"; return 1
